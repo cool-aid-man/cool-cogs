@@ -25,7 +25,7 @@ SOFTWARE.
 """
 
 from importlib import reload
-from typing import Final, Generator, List, Literal, Sequence, TypeAlias, Union
+from typing import Final, Generator, List, Literal, Sequence, Tuple, TypeAlias, Union
 
 import discord
 from redbot.core import commands
@@ -36,12 +36,29 @@ from .views import PageSource, PaginatedView
 
 PIP: Final[str] = "pip3"
 
+# The lowest discord.py that ships Components V2
+COMPONENTS_V2_DPY_VERSION: Final[Tuple[int, int, int]] = (2, 6, 0)
+
 RequesterType: TypeAlias = Literal["discord_deleted_user", "owner", "user", "user_strict"]
 
 
 async def menu(ctx: commands.Context, pages: List[Union[str, discord.Embed]]) -> None:
     view = PaginatedView(PageSource(pages))
     await view.send_initial_message(ctx)
+
+
+async def validate_discord_version(bot: Red) -> None:
+    if tuple(discord.version_info[:3]) >= COMPONENTS_V2_DPY_VERSION:
+        return
+
+    required = ".".join(str(part) for part in COMPONENTS_V2_DPY_VERSION)
+    message = (
+        f"The Tags cog requires discord.py {required} or higher for the `component` block, but "
+        f"discord.py {discord.__version__} is installed. discord.py is pinned by Red, so update "
+        "Red to a version that ships a newer discord.py, then restart your bot and reload Tags."
+    )
+    await bot.send_to_owners(message)
+    raise CogLoadError(message)
 
 
 async def validate_tagscriptengine(bot: Red, tse_version: str, *, reloaded: bool = False) -> None:

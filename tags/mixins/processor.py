@@ -42,7 +42,6 @@ from ..abc import MixinMeta
 from ..blocks import (
     AllowedMentionsBlock,
     CommandInfoBlock,
-    ComponentBlock,
     DeleteBlock,
     ReactBlock,
     ReplyBlock,
@@ -113,6 +112,7 @@ class Processor(MixinMeta):
             tse.StrictVariableGetterBlock(),
             tse.SubstringBlock(),
             tse.EmbedBlock(),
+            tse.ComponentBlock(),
             tse.ReplaceBlock(),
             tse.PythonBlock(),
             tse.URLEncodeBlock(),
@@ -134,7 +134,6 @@ class Processor(MixinMeta):
         tag_blocks: List[tse.Block] = [
             AllowedMentionsBlock(),
             CommandInfoBlock(self.bot),
-            ComponentBlock(),
             DeleteBlock(),
             SilentBlock(),
             ReplyBlock(),
@@ -183,8 +182,8 @@ class Processor(MixinMeta):
     def _resolve_target_member(
         cls, ctx: commands.Context, args: str
     ) -> Optional[discord.Member]:
-        # Only the first match is used, the rest are ignored.
-        # An @mention always wins; failing that, the first raw user id
+        # Only the first match is used, the rest are
+        # ignored. An @mention always wins; failing that, the first raw user id
         # in the arguments is resolved - but only if that id is a member of this guild
         if ctx.message.mentions:
             first = ctx.message.mentions[0]
@@ -203,6 +202,7 @@ class Processor(MixinMeta):
         member = cls._resolve_target_member(ctx, args)
         target = tse.MemberAdapter(member) if member is not None else author
         channel = tse.ChannelAdapter(ctx.channel)
+        # {bot} exposes the bot user (and owner-only stats).
         bot = tse.RedBotAdapter(
             ctx.bot, owner=ctx.author.id in (ctx.bot.owner_ids or set())
         )
@@ -380,7 +380,7 @@ class Processor(MixinMeta):
                     text_to_file(content, filename="roleids.txt")
                 )
                 leading = None
-            kwargs["view"] = self.build_components_v2_view(components_v2, leading)
+            kwargs["view"] = tse.build_components_v2_view(components_v2, leading)
             content = None
         else:
             kwargs["embed"] = embed
@@ -413,68 +413,6 @@ class Processor(MixinMeta):
             content = None
 
         return await self.send_quietly(destination, content, **kwargs)
-
-    @staticmethod
-    def build_components_v2_view(
-        layout: Dict[str, Any], leading_content: Optional[str] = None
-    ) -> discord.ui.LayoutView:
-        items: List[Dict[str, Any]] = []
-        if leading_content:
-            # The folded-in plain output counts toward the 4000-char V2 text
-            # cap, so trim it to whatever budget the layout's text leaves.
-            used = sum(
-                len(i["content"])
-                for i in layout["items"]
-                if i["type"] in ("text", "section")
-            )
-            remaining = 4000 - used
-            if remaining <= 0:
-                leading_content = None
-            elif len(leading_content) > remaining:
-                leading_content = leading_content[: max(0, remaining - 1)] + "…"
-            if leading_content:
-                items.append({"type": "text", "content": leading_content})
-        items.extend(layout["items"])
-
-        children: List[discord.ui.Item] = []
-        for item in items:
-            kind = item["type"]
-            if kind == "text":
-                children.append(discord.ui.TextDisplay(item["content"]))
-            elif kind == "section":
-                text = item.get("content") or "​"
-                children.append(
-                    discord.ui.Section(
-                        text, accessory=discord.ui.Thumbnail(item["thumbnail"])
-                    )
-                )
-            elif kind == "separator":
-                spacing = (
-                    discord.SeparatorSpacing.large
-                    if item["large"]
-                    else discord.SeparatorSpacing.small
-                )
-                children.append(
-                    discord.ui.Separator(visible=item["visible"], spacing=spacing)
-                )
-            elif kind == "gallery":
-                children.append(
-                    discord.ui.MediaGallery(
-                        *[discord.MediaGalleryItem(url) for url in item["urls"]]
-                    )
-                )
-
-        if not children:
-            children.append(discord.ui.TextDisplay("​"))
-
-        view = discord.ui.LayoutView(timeout=None)
-        accent = layout.get("accent_color")
-        if layout.get("framed") or accent is not None:
-            view.add_item(discord.ui.Container(*children, accent_colour=accent))
-        else:
-            for child in children:
-                view.add_item(child)
-        return view
 
     async def process_commands(
         self, messages: List[discord.Message], silent: bool, reply: bool, overrides: Dict[Any, Any]
