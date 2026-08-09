@@ -36,8 +36,21 @@ from .views import PageSource, PaginatedView
 
 PIP: Final[str] = "pip3"
 
-# The lowest discord.py that ships Components V2
+# Minimum discord.py version providing Components V2 support (LayoutView, Container, etc.).
 COMPONENTS_V2_DPY_VERSION: Final[Tuple[int, int, int]] = (2, 6, 0)
+
+# Conservative cap on {command}/{c} blocks per tag to limit blast radius and rate limits.
+DEFAULT_COMMAND_LIMIT: Final[int] = 3
+MAX_COMMAND_LIMIT: Final[int] = 10
+
+# Total sleep budget per tag (shared across all {sleep} blocks to limit open-invocation delays).
+MAX_TAG_SLEEP_SECONDS: Final[float] = 10.0
+
+# Max characters produced per tag; provides generous headroom while blocking event-loop-freezing expansion loops.
+MAX_TAGSCRIPT_WORKLOAD: Final[int] = 100_000
+
+# Max tag name length; keeps prefix command and dashboard validators in sync.
+MAX_TAG_NAME_LENGTH: Final[int] = 300
 
 RequesterType: TypeAlias = Literal["discord_deleted_user", "owner", "user", "user_strict"]
 

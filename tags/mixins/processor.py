@@ -30,7 +30,8 @@ import logging
 import re
 import time
 from copy import copy
-from typing import Any, Coroutine, Dict, List, Optional, Type, Union
+from functools import partial
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Type, Union
 
 import discord
 import TagScriptEngine as tse
@@ -40,7 +41,6 @@ from redbot.core.utils.menus import start_adding_reactions
 
 from ..abc import MixinMeta
 from ..blocks import (
-    AllowedMentionsBlock,
     CommandInfoBlock,
     DeleteBlock,
     ReactBlock,
@@ -49,6 +49,7 @@ from ..blocks import (
 )
 from ..errors import BlacklistCheckFailure, RequireCheckFailure, WhitelistCheckFailure
 from ..objects import ReplyContext, SilentContext, Tag
+from ..utils import MAX_TAG_SLEEP_SECONDS
 
 log = logging.getLogger("red.coolaid.tags.processor")
 
@@ -69,6 +70,12 @@ class Processor(MixinMeta):
 
     # How long a fetched banner url is reused before another fetch is allowed.
     BANNER_CACHE_TTL: int = 1800  # 30 minutes
+    # Hard cap on cached banner entries so the cache can't grow unbounded.
+    BANNER_CACHE_MAX: int = 1024
+
+    # The `uses` counter is persisted every Nth use instead of on every
+    # invocation; the remainder is flushed on cog unload.
+    USES_PERSIST_INTERVAL: int = 10
 
     def __init__(self) -> None:
         self.role_converter: commands.RoleConverter = commands.RoleConverter()
@@ -76,24 +83,36 @@ class Processor(MixinMeta):
         self.member_converter: commands.MemberConverter = commands.MemberConverter()
         self.emoji_converter: commands.EmojiConverter = commands.EmojiConverter()
 
-        # A banner is fetched at most once per TTL window per user.
+        # `user_id -> (timestamp, banner_url)` cache to limit REST fetches to once per TTL per user.
         self._banner_cache: Dict[int, tuple] = {}
-        # Per-invoker throttle on banner *fetches* (cache misses only). And reading Cache is FREE
+        # Tags whose `uses` counter has unpersisted increments.
+        self._dirty_tags: Set[Tag] = set()
+        # Per-invoker throttle on banner *fetches* (cache misses only), taken
+        # once per invocation. Cache hits never consume it.
         self._banner_cooldown: commands.CooldownMapping = commands.CooldownMapping.from_cooldown(
-            1, 10.0, commands.BucketType.user
+            2, 10.0, commands.BucketType.user
         )
 
-        self.bot.add_dev_env_value("tse", lambda ctx: tse)
+        with contextlib.suppress(ValueError, TypeError, RuntimeError):
+            self.bot.add_dev_env_value("tse", lambda ctx: tse)
         super().__init__()
 
     async def cog_unload(self) -> None:
         self.bot.remove_dev_env_value("tse")
+        # Flush use counters that haven't hit the persist interval yet. Skip
+        # tags that are no longer cached (deleted) so they aren't resurrected.
+        for tag in self._dirty_tags:
+            if tag.cache_path.get(tag.name) is tag:
+                await tag.update_config()
+        self._dirty_tags.clear()
         await super().cog_unload()
 
     async def initialize_interpreter(self, data: Optional[Dict[str, Any]] = None) -> None:
         if not data:
             data = await self.config.all()
         self.dot_parameter = data["dot_parameter"]
+        self.send_response_first = data["send_response_first"]
+        self.command_limit = data["command_limit"]
 
         tse_blocks: List[tse.Block] = [
             tse.MathBlock(),
@@ -118,7 +137,8 @@ class Processor(MixinMeta):
             tse.URLEncodeBlock(),
             tse.RequireBlock(),
             tse.BlacklistBlock(),
-            tse.CommandBlock(),
+            tse.CommandBlock(limit=data["command_limit"]),
+            tse.SleepBlock(limit=MAX_TAG_SLEEP_SECONDS),
             tse.OverrideBlock(),
             tse.RedirectBlock(),
             tse.CooldownBlock(),
@@ -130,24 +150,23 @@ class Processor(MixinMeta):
             tse.ListBlock(),
             tse.CycleBlock(),
             tse.OrdinalBlock(),
+            tse.AllowedMentionsBlock(),
         ]
         tag_blocks: List[tse.Block] = [
-            AllowedMentionsBlock(),
             CommandInfoBlock(self.bot),
             DeleteBlock(),
             SilentBlock(),
             ReplyBlock(),
             ReactBlock(),
         ]
+        custom_blocks: List[tse.Block] = [block() for block in await self.compile_blocks(data)]
         interpreter: Union[Type[tse.AsyncInterpreter], Type[tse.Interpreter]] = (
             tse.AsyncInterpreter if data["async_enabled"] else tse.Interpreter
         )
         self.async_enabled = data["async_enabled"]
         self.engine: Union[tse.AsyncInterpreter, tse.Interpreter] = interpreter(
-            tse_blocks + tag_blocks
+            tse_blocks + tag_blocks + custom_blocks
         )
-        for block in await self.compile_blocks(data):
-            self.engine.blocks.append(block())
 
     @commands.Cog.listener()
     async def on_command_error(
@@ -222,33 +241,54 @@ class Processor(MixinMeta):
     async def _inject_banners(
         self, ctx: commands.Context, seed: Dict[str, tse.Adapter]
     ) -> None:
-        # The banner is empty by default; we only override it when a fetch succeeds.
+        # {author}/{user} and {target}/{member} share adapters, so updating "author" and "target" covers all aliases.
+        adapters = []
         for key in ("author", "target"):
             adapter = seed.get(key)
             member = getattr(adapter, "object", None)
-            if member is None:
-                continue
-            url = await self._resolve_banner(ctx, member.id)
+            if member is not None:
+                adapters.append((adapter, member.id))
+        if not adapters:
+            return
+        # Budget is per invocation (on cache misses) so querying multiple unique users doesn't bypass API rate limits.
+        needs_fetch = any(not self._banner_is_fresh(user_id) for _, user_id in adapters)
+        may_fetch = self._take_banner_budget(ctx) if needs_fetch else False
+        for adapter, user_id in adapters:
+            url = await self._resolve_banner(ctx, user_id, may_fetch=may_fetch)
             if url is not None:
                 adapter._attributes["banner"] = url
 
-    async def _resolve_banner(self, ctx: commands.Context, user_id: int) -> Optional[str]:
-        # A fresh cache hit is free - it never touches
-        # the cooldown or the API. Only a miss/expiry attempts a fetch, and that
-        # fetch is gated by a per-invoker cooldown; if the caller is on cooldown
-        # the last-known (stale) url is served instead, or None if there is none.
+    def _banner_is_fresh(self, user_id: int) -> bool:
+        cached = self._banner_cache.get(user_id)
+        return cached is not None and time.monotonic() - cached[0] < self.BANNER_CACHE_TTL
+
+    def _take_banner_budget(self, ctx: commands.Context) -> bool:
+        """Consume this invoker's fetch token. Returns whether a fetch may run."""
+        bucket = self._banner_cooldown.get_bucket(ctx.message)
+        return not (bucket is not None and bucket.update_rate_limit())
+
+    async def _resolve_banner(
+        self, ctx: commands.Context, user_id: int, *, may_fetch: bool = True
+    ) -> Optional[str]:
+        # Returns banner URL ("" if none, None if unresolvable). Serves stale cache if `may_fetch` is False.
         now = time.monotonic()
         cached = self._banner_cache.get(user_id)
         if cached is not None and now - cached[0] < self.BANNER_CACHE_TTL:
             return cached[1]
-        bucket = self._banner_cooldown.get_bucket(ctx.message)
-        if bucket is not None and bucket.update_rate_limit():
+        if not may_fetch:
             return cached[1] if cached is not None else None
         try:
             user = await self.bot.fetch_user(user_id)
         except discord.HTTPException:
             return cached[1] if cached is not None else None
         url = user.banner.url if user.banner else ""
+        if len(self._banner_cache) >= self.BANNER_CACHE_MAX:
+            for uid, (ts, _) in list(self._banner_cache.items()):
+                if now - ts >= self.BANNER_CACHE_TTL:
+                    del self._banner_cache[uid]
+            if len(self._banner_cache) >= self.BANNER_CACHE_MAX:
+                oldest = min(self._banner_cache, key=lambda uid: self._banner_cache[uid][0])
+                del self._banner_cache[oldest]
         self._banner_cache[user_id] = (now, url)
         return url
 
@@ -266,21 +306,31 @@ class Processor(MixinMeta):
         args_adapter = seed_variables.get("args")
         args_text = args_adapter.string if isinstance(args_adapter, tse.StringAdapter) else ""
         seed = self.get_seed_from_context(ctx, args_text)
+        # Banner is gateway-absent, so only pay for the REST fetch when the
+        # tagscript actually references {author/target/...(banner)}.
         if self.BANNER_RE.search(tag.tagscript):
             await self._inject_banners(ctx, seed)
         seed_variables.update(seed)
 
-        output = await tag.run(seed_variables, **kwargs)
-        await tag.update_config()
+        try:
+            output = await tag.run(seed_variables, **kwargs)
+        except tse.WorkloadExceededError:
+            log.warning("Tag %r exceeded the workload limit.", tag.name)
+            await ctx.send(
+                "This tag produced too much output while running and was stopped."
+            )
+            return
+        if tag.uses % self.USES_PERSIST_INTERVAL == 0:
+            await tag.update_config()
+            self._dirty_tags.discard(tag)
+        else:
+            self._dirty_tags.add(tag)
         dispatch_prefix = "tag" if tag.guild_id else "g-tag"
         self.bot.dispatch("commandstats_action_v2", f"{dispatch_prefix}:{tag}", ctx.guild)
         to_gather = []
         command_messages = []
         content = output.body if output.body else None
-        # Output longer than Discord's limit is normally truncated. The ONly
-        # exception is {author(roleids)} (and its user/target/member aliases):
-        # the full list is sent as a .txt attachment instead of being cut off.
-        # Everything else keeps the original truncation behaviour.
+        # `{author(roleids)}` output >2000 chars is attached as a .txt file; other outputs are truncated.
         send_as_file = False
         if content and len(content) > 2000:
             if self.ROLEIDS_RE.search(tag.tagscript):
@@ -307,22 +357,38 @@ class Processor(MixinMeta):
 
             if actions.get("commands"):
                 for command in actions["commands"]:
-                    if command.split()[0] == "invoketag":
+                    split = command.split()
+                    if split and split[0] == "invoketag":
                         await ctx.send("Tag looping isn't allowed.")
                         return
+                    # Queue empty `{c: }` commands to keep `{sleep}` list indices intact; invalid commands no-op.
                     new = copy(ctx.message)
                     new.content = ctx.prefix + command
                     command_messages.append(new)
 
-        # this is going to become an asynchronous swamp
-        msg = await self.send_tag_response(ctx, actions, content, as_file=send_as_file)
-        if msg and (react := actions.get("react")):
-            to_gather.append(self.react_to_list(ctx, msg, react))
-        if command_messages:
-            silent = actions.get("silent", False)
-            reply = actions.get("reply", False)
-            overrides = actions.get("overrides", {})
-            to_gather.append(self.process_commands(command_messages, silent, reply, overrides))
+        # Commands run before tag response by default; `[p]tagsettings responsefirst` flips this order.
+        silent = actions.get("silent", False)
+        reply = actions.get("reply", False)
+        overrides = actions.get("overrides", {})
+        sleeps = actions.get("sleeps") or []
+
+        async def run_commands() -> None:
+            # {sleep} blocks live in this phase too, so a tag with only sleeps
+            # still pauses before its response is posted.
+            if command_messages or sleeps:
+                await self.process_commands(command_messages, silent, reply, overrides, sleeps)
+
+        async def post_response() -> None:
+            msg = await self.send_tag_response(ctx, actions, content, as_file=send_as_file)
+            if msg and (react := actions.get("react")):
+                to_gather.append(self.react_to_list(ctx, msg, react))
+
+        if self.send_response_first:
+            await post_response()
+            await run_commands()
+        else:
+            await run_commands()
+            await post_response()
 
         if to_gather:
             await asyncio.gather(*to_gather)
@@ -370,8 +436,7 @@ class Processor(MixinMeta):
             return
 
         if components_v2:
-            # A Components V2 message cannot carry content or embeds, so 
-            # plain text is folded as 1st block & anything else is dropped
+            # Components V2 layout replaces content/embeds; plain text becomes the first block, embed is dropped.
             leading = content
             if as_file and content:
                 # {author(roleids)} overflow: keep it as a .txt attachment
@@ -388,7 +453,7 @@ class Processor(MixinMeta):
         if allowed_mentions := actions.get("allowed_mentions"):
             if isinstance(ctx.author, discord.Member):
                 if (
-                    self.bot.is_owner(ctx.author)
+                    await self.bot.is_owner(ctx.author)
                     or ctx.author.guild_permissions.manage_guild
                     or allowed_mentions.get("override", False)
                 ):
@@ -415,16 +480,36 @@ class Processor(MixinMeta):
         return await self.send_quietly(destination, content, **kwargs)
 
     async def process_commands(
-        self, messages: List[discord.Message], silent: bool, reply: bool, overrides: Dict[Any, Any]
+        self,
+        messages: List[discord.Message],
+        silent: bool,
+        reply: bool,
+        overrides: Dict[Any, Any],
+        sleeps: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        command_tasks: List[asyncio.Task[None]] = []
-        for message in messages:
-            command_task: asyncio.Task[None] = asyncio.create_task(
-                self.process_command(message, silent, reply, overrides)
-            )
-            command_tasks.append(command_task)
-            await asyncio.sleep(0.1)
-        await asyncio.gather(*command_tasks)
+        # Runs commands sequentially with {sleep} blocks; uses coroutine factories to avoid un-awaited coroutine leaks on failure.
+        sleeps = sleeps or []
+        steps: List[Callable[[], Awaitable[Any]]] = []
+        for index, message in enumerate(messages):
+            steps.extend(self._sleeps_at(sleeps, index))
+            steps.append(partial(self.process_command, message, silent, reply, overrides))
+        # Trailing sleeps (or all sleeps in tags without command blocks).
+        steps.extend(self._sleeps_at(sleeps, len(messages), trailing=True))
+        for position, step in enumerate(steps):
+            if position:
+                # Space out consecutive steps to avoid rate-limit bursts.
+                await asyncio.sleep(0.10)
+            await step()
+
+    @staticmethod
+    def _sleeps_at(
+        sleeps: List[Dict[str, Any]], index: int, *, trailing: bool = False
+    ) -> List[Callable[[], Awaitable[Any]]]:
+        return [
+            partial(asyncio.sleep, sleep["seconds"])
+            for sleep in sleeps
+            if (sleep["index"] >= index if trailing else sleep["index"] == index)
+        ]
 
     async def process_command(
         self,
@@ -448,8 +533,7 @@ class Processor(MixinMeta):
         cls, command: commands.Command, overrides: Dict[str, Any]
     ) -> commands.Command:
         overriden_command = copy(command)
-        # overriden_command = command.copy() # does not work as it makes ctx a regular argument
-        # overriden_command.cog = command.cog
+        # `command.copy()` is avoided because it converts `ctx` into a regular argument.
         requires: commands.Requires = copy(command.requires)
         priv_level = requires.privilege_level
         if priv_level not in (
@@ -475,8 +559,7 @@ class Processor(MixinMeta):
 
     async def _get_roles(self, ctx: commands.Context, mentions: List[str]) -> List[discord.Role]:
         tasks: List[Coroutine[Any, Any, Optional[discord.Role]]] = [
-            await asyncio.to_thread(self._convert_roles_silently, ctx, argument)
-            for argument in mentions
+            self._convert_roles_silently(ctx, argument) for argument in mentions
         ]
         converted: List[Optional[discord.Role]] = await asyncio.gather(*tasks)
         return [role for role in converted if role is not None]
@@ -497,6 +580,11 @@ class Processor(MixinMeta):
         if to_gather:
             await asyncio.gather(*to_gather)
 
+    @staticmethod
+    def _author_roles(ctx: commands.Context) -> List[discord.Role]:
+        # Tags are invokable in DMs, where ctx.author is a User with no `roles`.
+        return getattr(ctx.author, "roles", [])
+
     async def validate_requires(self, ctx: commands.Context, requires: Dict[str, Any]) -> None:
         for argument in requires["items"]:
             role_or_channel = await self.role_or_channel_convert(ctx, argument)
@@ -504,7 +592,7 @@ class Processor(MixinMeta):
                 continue
             if (
                 isinstance(role_or_channel, discord.Role)
-                and role_or_channel in ctx.author.roles
+                and role_or_channel in self._author_roles(ctx)
                 or not isinstance(role_or_channel, discord.Role)
                 and role_or_channel == ctx.channel
             ):
@@ -518,7 +606,7 @@ class Processor(MixinMeta):
                 continue
             if (
                 isinstance(role_or_channel, discord.Role)
-                and role_or_channel in ctx.author.roles
+                and role_or_channel in self._author_roles(ctx)
                 or not isinstance(role_or_channel, discord.Role)
                 and role_or_channel == ctx.channel
             ):

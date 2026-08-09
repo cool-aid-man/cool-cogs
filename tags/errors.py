@@ -37,6 +37,9 @@ __all__ = (
     "BlacklistCheckFailure",
     "TagFeedbackError",
     "TagAliasError",
+    "BlockCompileError",
+    "TagCharacterLimitReached",
+    "TagWorkloadExceeded",
 )
 
 
@@ -84,3 +87,13 @@ class TagCharacterLimitReached(TagError):
 
     def __init__(self, limit: int, length: int) -> None:
         super().__init__(f"TagScript cannot be longer than {hn(limit)} (**{hn(length)}**).")
+
+
+class TagWorkloadExceeded(TagError):
+    """Raised when processing a tag produces more output than the limit allows."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"This TagScript produces more than {hn(limit)} characters of output while "
+            "processing. Reduce how much text it builds up."
+        )

@@ -15,6 +15,35 @@ Block Syntax
 
 ``<arg>`` = Required
 
+.. _Declining Blocks:
+
+When A Block Cannot Handle Its Input
+------------------------------------
+
+A block that cannot handle what it was given does not raise an error - it **declines**,
+and a declined block leaves its literal text in the message. So a block that shows up
+verbatim in the output is usually telling you it could not use its input:
+
+.. code-block:: yaml
+
+    {math:1/0}          # -> {math:1/0}    division by zero is not a number
+    {range:10}          # -> {range:10}    "10" is a number, not a lowest-highest range
+
+This is deliberate, and it is the same mechanism that lets a **variable named after a
+block** be read. A block always gets first refusal on its own name, so a variable with
+that name is only reachable through a form the block itself declines:
+
+.. code-block:: yaml
+
+    {=(math):hi}
+    {math}              # -> hi     the math block needs an expression, so it declines
+    {math:1+1}          # -> 2.0    the math block handles this, and wins
+
+.. tip::
+    If a block is appearing literally in your tag's output, check its documented
+    parameter and payload first - the block is refusing the input, not erroring.
+    See the caution in the :ref:`Assignment Block` for the variable-naming side of this.
+
 Usage
 -----
 .. note:: ``[p]`` is your prefix.
@@ -39,10 +68,12 @@ Tags come with built-in variable blocks you can access for more information abou
 These are:
 
 *   ``args``
+*   ``uses``
 *   ``author`` | ``user``
 *   ``target`` | ``member``
 *   ``channel``
 *   ``guild`` | ``server``
+*   ``bot``
 
 You can see attributes available using these blocks in :doc:`default_variables`.
 

@@ -26,7 +26,6 @@ SOFTWARE.
 
 from typing import Tuple
 
-from .allowed_mentions import AllowedMentionsBlock as AllowedMentionsBlock
 from .commandinfo import CommandInfoBlock as CommandInfoBlock
 from .customcom import ContextVariableBlock as ContextVariableBlock
 from .customcom import ConverterBlock as ConverterBlock
@@ -36,7 +35,6 @@ from .reply import ReplyBlock as ReplyBlock
 from .silent import SilentBlock as SilentBlock
 
 __all__: Tuple[str, ...] = (
-    "AllowedMentionsBlock",
     "CommandInfoBlock",
     "DeleteBlock",
     "SilentBlock",

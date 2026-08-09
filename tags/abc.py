@@ -51,12 +51,16 @@ class MixinMeta(ABC):
     session: ClientSession
     engine: Union[tse.AsyncInterpreter, tse.Interpreter]
 
+    # Declared here for type checkers; assigned in Tags.__init__.
+    guild_tag_cache: defaultdict[int, Dict[str, Tag]]
+    global_tag_cache: Dict[str, Tag]
+    dot_parameter: Optional[bool]
+    async_enabled: Optional[bool]
+    send_response_first: Optional[bool]
+    command_limit: Optional[int]
+
     def __init__(self, *_args: Any) -> None:
         super().__init__(*_args)
-        self.guild_tag_cache: defaultdict[int, Dict[str, Tag]]
-        self.global_tag_cache: Dict[str, Tag]
-        self.dot_parameter: Optional[bool]
-        self.async_enabled: Optional[bool]
 
     @classmethod
     @abstractmethod
@@ -140,7 +144,14 @@ class MixinMeta(ABC):
     async def validate_tagscript(self, ctx: commands.Context, tagscript: str) -> bool: ...
 
     @abstractmethod
-    async def validate_tag_count(self, guild: discord.Guild) -> None: ...
+    async def check_tagscript(self, tagscript: str) -> Dict[str, Any]: ...
+
+    @staticmethod
+    @abstractmethod
+    def check_tagscript_permissions(actions: Dict[str, Any], *, manage_guild: bool) -> None: ...
+
+    @abstractmethod
+    async def validate_tag_count(self, guild: discord.Guild, *, adding: int = 1) -> None: ...
 
     @abstractmethod
     async def message_eligible_as_tag(self, message: discord.Message) -> bool: ...
@@ -170,7 +181,12 @@ class MixinMeta(ABC):
 
     @abstractmethod
     async def process_commands(
-        self, messages: List[discord.Message], silent: bool, reply: bool, overrides: Dict[Any, Any]
+        self,
+        messages: List[discord.Message],
+        silent: bool,
+        reply: bool,
+        overrides: Dict[Any, Any],
+        sleeps: Optional[List[Dict[str, Any]]] = None,
     ) -> None: ...
 
     @abstractmethod

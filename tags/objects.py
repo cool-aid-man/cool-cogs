@@ -35,6 +35,7 @@ from redbot.core.config import Group
 from redbot.core.utils.chat_formatting import box, humanize_list, humanize_number, inline, pagify
 
 from .errors import TagAliasError
+from .utils import MAX_TAGSCRIPT_WORKLOAD
 
 if TYPE_CHECKING:
     from .core import Tags
@@ -140,6 +141,7 @@ class Tag:
         output = cog.engine.process(
             self.tagscript,
             seed_variables,
+            charlimit=MAX_TAGSCRIPT_WORKLOAD,
             dot_parameter=cog.dot_parameter,
             cooldown_key=self.cooldown_key,
             **kwargs,
@@ -164,7 +166,8 @@ class Tag:
 
     def remove_from_cache(self) -> None:
         path = self.cache_path
-        del path[self.name]
+        # `pop()` instead of `del` so missing cache keys don't raise KeyError and abort cleanup.
+        path.pop(self.name, None)
         for alias in self.aliases:
             try:
                 del path[alias]
@@ -236,6 +239,22 @@ class Tag:
         await self.update_config()
         return f"Alias `{alias}` removed from {self.name_prefix.lower()} `{self}`."
 
+    async def rename(self, new_name: str) -> str:
+        old_name, old_cooldown_key = self.name, self.cooldown_key
+        self.name = new_name
+        # Re-key config and cache in-place to preserve tag attributes and alias pointers without recreating the object.
+        if self._real_tag:
+            async with self.config_path.tags() as t:
+                t.pop(old_name, None)
+                t[new_name] = self.to_dict()
+        path = self.cache_path
+        path.pop(old_name, None)
+        path[new_name] = self
+        cooldown = tse.CooldownBlock.COOLDOWNS.pop(old_cooldown_key, None)
+        if cooldown is not None:
+            tse.CooldownBlock.COOLDOWNS[self.cooldown_key] = cooldown
+        return f"{self.name_prefix} `{old_name}` renamed to `{new_name}`."
+
     async def edit_tagscript(self, tagscript: str) -> str:
         old_tagscript = len(self.tagscript)
         self.tagscript = tagscript
@@ -263,7 +282,8 @@ class Tag:
             timestamp=self.created_at,
         ).set_footer(text="Created at")
         if self.guild_id:
-            e.set_author(name=ctx.guild, icon_url=ctx.guild.icon.url)
+            # `icon` is None for a guild without one - don't chain to `.url`.
+            e.set_author(name=ctx.guild, icon_url=getattr(ctx.guild.icon, "url", None))
         else:
             e.set_author(name=ctx.me, icon_url=ctx.me.display_avatar.url)
         return e

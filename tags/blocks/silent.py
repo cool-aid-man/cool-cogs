@@ -24,7 +24,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
-from typing import Optional
+from typing import ClassVar, Optional, Tuple
 
 from TagScriptEngine import Block, Context, helper_parse_if
 
@@ -58,17 +58,21 @@ class SilentBlock(Block):
         # The ping command runs and its output is shown normally.
     """
 
-    def will_accept(self, ctx: Context) -> bool:
-        dec = ctx.verb.declaration.lower()
-        return any([dec == "silent", dec == "silence"])
+    ACCEPTED_NAMES: ClassVar[Tuple[str, ...]] = ("silent", "silence")
+
+    @classmethod
+    def will_accept(cls, ctx: Context) -> bool:
+        return super().will_accept(ctx)
 
     def process(self, ctx: Context) -> Optional[str]:
         if "silent" in ctx.response.actions.keys():
-            return None
+            # Consume the repeat; None leaks the raw block text into the output.
+            return ""
         if ctx.verb.parameter is None:
             value = True
         else:
-            value = helper_parse_if(ctx.verb.parameter)
+            # See DeleteBlock: keep the tri-state out of the action dict.
+            value = helper_parse_if(ctx.verb.parameter) or False
         ctx.response.actions["silent"] = value
         return ""
 

@@ -33,6 +33,7 @@ from redbot.core import commands
 
 from .errors import TagError
 from .objects import Tag
+from .utils import MAX_TAG_NAME_LENGTH
 
 PASTEBIN_RE: Pattern[str] = re.compile(
     r"(?:https?://(?:www\.)?)?pastebin\.com/(?:raw/)?([a-zA-Z0-9]+)"
@@ -53,6 +54,15 @@ class TagName(TagSearcher, commands.Converter[str]):
         super().__init__(**kwargs)
 
     async def convert(self, ctx: commands.Context, argument: str) -> str:
+        # Normalise first so validation checks run against the final stored tag name.
+        argument = "".join(argument.split())
+
+        if len(argument) > MAX_TAG_NAME_LENGTH:
+            raise commands.BadArgument(
+                f"Tag names cannot be longer than {MAX_TAG_NAME_LENGTH} characters "
+                f"(**{len(argument)}**)."
+            )
+
         command = ctx.bot.get_command(argument)
         if command:
             raise commands.BadArgument(f"`{argument}` is already a registered command.")
@@ -62,7 +72,7 @@ class TagName(TagSearcher, commands.Converter[str]):
             if tag:
                 raise commands.BadArgument(f"`{argument}` is already a registered tag or alias.")
 
-        return "".join(argument.split())
+        return argument
 
 
 class TagConverter(TagSearcher, commands.Converter[Tag]):
