@@ -54,6 +54,16 @@ Redirect Block
 
 .. autoclass:: TagScriptEngine.RedirectBlock
 
+.. note::
+    ``{redirect}`` moves only the tag's own message, never the output of its
+    ``{c:}`` commands. Commands always run in the channel the tag was used in,
+    as if typed there: their replies post in that channel, and a command that
+    acts on "this channel" acts on that one.
+
+    - ``{redirect(reply)}`` sends only the tag's message as a reply; ``{reply}``
+      also makes each command answer as a reply.
+    - ``{silent}`` hides what the commands send.
+
 ^^^^^^^^^^^^
 Delete Block
 ^^^^^^^^^^^^
@@ -78,6 +88,10 @@ Command Block
 ^^^^^^^^^^^^^
 
 .. autoclass:: TagScriptEngine.CommandBlock
+
+.. note::
+    A command always runs in the channel the tag was used in, even when the tag
+    has a ``{redirect}``. See the note under :ref:`Redirect Block`.
 
 ^^^^^^^^^^^
 Sleep Block

@@ -31,7 +31,7 @@ import re
 import time
 from copy import copy
 from functools import partial
-from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Type, Union
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Tuple, Type, Union
 
 import discord
 import TagScriptEngine as tse
@@ -74,7 +74,7 @@ class Processor(MixinMeta):
     BANNER_CACHE_MAX: int = 1024
 
     # The `uses` counter is persisted every Nth use instead of on every
-    # invocation; the remainder is flushed on cog unload.
+    # invocation; the remainder is flushed on unload or when an idle server is dropped.
     USES_PERSIST_INTERVAL: int = 10
 
     def __init__(self) -> None:
@@ -103,7 +103,7 @@ class Processor(MixinMeta):
         # tags that are no longer cached (deleted) so they aren't resurrected.
         for tag in self._dirty_tags:
             if tag.cache_path.get(tag.name) is tag:
-                await tag.update_config()
+                await tag.save()
         self._dirty_tags.clear()
         await super().cog_unload()
 
@@ -175,6 +175,7 @@ class Processor(MixinMeta):
         if not isinstance(error, commands.CommandNotFound):
             return
         message: discord.Message = ctx.message
+        await self.ensure_loaded(ctx.guild)
         tag = self.get_tag(ctx.guild, ctx.invoked_with, check_global=True)
         if tag and await self.message_eligible_as_tag(message):
             prefix = ctx.prefix
@@ -321,7 +322,7 @@ class Processor(MixinMeta):
             )
             return
         if tag.uses % self.USES_PERSIST_INTERVAL == 0:
-            await tag.update_config()
+            await tag.save()
             self._dirty_tags.discard(tag)
         else:
             self._dirty_tags.add(tag)
@@ -349,12 +350,6 @@ class Processor(MixinMeta):
                 elif response.strip():
                     await ctx.send(response[:2000])
                 return
-            if delete := actions.get("delete", False):
-                to_gather.append(self.delete_quietly(ctx))
-
-            if delete is False and (reactu := actions.get("reactu")):
-                to_gather.append(self.react_to_list(ctx, ctx.message, reactu))
-
             if actions.get("commands"):
                 for command in actions["commands"]:
                     split = command.split()
@@ -366,6 +361,18 @@ class Processor(MixinMeta):
                     new.content = ctx.prefix + command
                     command_messages.append(new)
 
+        # Built after the tag-looping check so an aborted tag neither deletes nor leaks a coroutine.
+        markers: List[Tuple[Tuple[int, int], Callable[[], Awaitable[Any]]]] = []
+        if delete := actions.get("delete", False):
+            markers.append((actions.get("delete_at", (0, 0)), partial(self.delete_quietly, ctx)))
+        if delete is False and (reactu := actions.get("reactu")):
+            markers.append(
+                (
+                    actions.get("reactu_at", (0, 0)),
+                    partial(self.react_to_list, ctx, ctx.message, reactu),
+                )
+            )
+
         # Commands run before tag response by default; `[p]tagsettings responsefirst` flips this order.
         silent = actions.get("silent", False)
         reply = actions.get("reply", False)
@@ -375,13 +382,16 @@ class Processor(MixinMeta):
         async def run_commands() -> None:
             # {sleep} blocks live in this phase too, so a tag with only sleeps
             # still pauses before its response is posted.
-            if command_messages or sleeps:
-                await self.process_commands(command_messages, silent, reply, overrides, sleeps)
+            if command_messages or sleeps or markers:
+                await self.process_commands(
+                    command_messages, silent, reply, overrides, sleeps, markers
+                )
 
         async def post_response() -> None:
             msg = await self.send_tag_response(ctx, actions, content, as_file=send_as_file)
             if msg and (react := actions.get("react")):
-                to_gather.append(self.react_to_list(ctx, msg, react))
+                # A task so reactions start now; the gather below still awaits it and holds the reference.
+                to_gather.append(asyncio.create_task(self.react_to_list(ctx, msg, react)))
 
         if self.send_response_first:
             await post_response()
@@ -486,15 +496,32 @@ class Processor(MixinMeta):
         reply: bool,
         overrides: Dict[Any, Any],
         sleeps: Optional[List[Dict[str, Any]]] = None,
+        markers: Optional[List[Tuple[Tuple[int, int], Callable[[], Awaitable[Any]]]]] = None,
     ) -> None:
         # Runs commands sequentially with {sleep} blocks; uses coroutine factories to avoid un-awaited coroutine leaks on failure.
         sleeps = sleeps or []
-        steps: List[Callable[[], Awaitable[Any]]] = []
+        timeline: List[Tuple[str, Callable[[], Awaitable[Any]]]] = []
         for index, message in enumerate(messages):
-            steps.extend(self._sleeps_at(sleeps, index))
-            steps.append(partial(self.process_command, message, silent, reply, overrides))
+            timeline.extend(("sleep", step) for step in self._sleeps_at(sleeps, index))
+            timeline.append(
+                ("command", partial(self.process_command, message, silent, reply, overrides))
+            )
         # Trailing sleeps (or all sleeps in tags without command blocks).
-        steps.extend(self._sleeps_at(sleeps, len(messages), trailing=True))
+        timeline.extend(
+            ("sleep", step) for step in self._sleeps_at(sleeps, len(messages), trailing=True)
+        )
+
+        # A marker runs before the first step reaching its recorded counts; stable sort keeps delete first on ties.
+        pending = sorted(markers or [], key=lambda marker: marker[0])
+        steps: List[Callable[[], Awaitable[Any]]] = []
+        done = {"command": 0, "sleep": 0}
+        for kind, step in timeline:
+            while pending and pending[0][0] <= (done["command"], done["sleep"]):
+                steps.append(pending.pop(0)[1])
+            steps.append(step)
+            done[kind] += 1
+        steps.extend(step for _, step in pending)
+
         for position, step in enumerate(steps):
             if position:
                 # Space out consecutive steps to avoid rate-limit bursts.

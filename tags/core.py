@@ -26,11 +26,14 @@ SOFTWARE.
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
-from collections import defaultdict
+import time
+from collections import OrderedDict, defaultdict
 from operator import itemgetter
-from typing import Any, Coroutine, Dict, Final, List, Optional, Union
+from pathlib import Path
+from typing import Any, Coroutine, Dict, Final, List, Optional, Set, Union
 
 import aiohttp
 import discord
@@ -38,6 +41,8 @@ from rapidfuzz import fuzz, process
 from redbot.core import commands
 from redbot.core.bot import Red
 from redbot.core.config import Config
+from redbot.core.data_manager import cog_data_path
+from redbot.core.errors import CogLoadError
 from redbot.core.utils import AsyncIter
 from redbot.core.utils.chat_formatting import humanize_list
 import TagScriptEngine as tse
@@ -48,11 +53,14 @@ from .dashboard import DashboardMixin
 from .errors import MissingTagPermissions, TagCharacterLimitReached, TagWorkloadExceeded
 from .mixins import Commands, OwnerCommands, Processor
 from .objects import Tag
+from .store import GLOBAL, TagStore
 from .utils import DEFAULT_COMMAND_LIMIT, MAX_TAGSCRIPT_WORKLOAD, RequesterType
 
 log: logging.Logger = logging.getLogger("red.coolaid.tags")
 
 TAGSCRIPT_LIMIT: Final[int] = 10_000
+# A server's tags leave memory after this long without a lookup.
+IDLE_UNLOAD: Final[int] = 3600
 
 
 class Tags(
@@ -69,7 +77,7 @@ class Tags(
     The TagScript documentation can be found [here](https://cool-cogs.readthedocs.io/en/latest/).
     """
 
-    __version__: Final[str] = "3.1.0"
+    __version__: Final[str] = "3.2.0"
     __author__: Final[List[str]] = ["Cool aid", "inthedark.org", "PhenoM4n4n", "sravan", "npc203"]
 
     def __init__(self, bot: Red) -> None:
@@ -97,12 +105,18 @@ class Tags(
 
         self.guild_tag_cache: defaultdict[int, Dict[str, Tag]] = defaultdict(dict)
         self.global_tag_cache: Dict[str, Tag] = {}
+        # Servers with at least one stored tag; a server not in here never reaches the store.
+        self._tag_scopes: Set[int] = set()
+        # Loaded servers, least recently used first, with the time of their last lookup.
+        self._loaded: OrderedDict[int, float] = OrderedDict()
+        self._loading: Dict[int, asyncio.Task] = {}
         self.initialize_task: Optional[asyncio.Task] = None
+        self.unload_idle_task: Optional[asyncio.Task] = None
         self.dot_parameter: Optional[bool] = None
         self.async_enabled: Optional[bool] = None
         self.send_response_first: Optional[bool] = None
         self.command_limit: Optional[int] = None
-        self.initialize_task: asyncio.Task = self.create_task(self.initialize())
+        self.store: TagStore = TagStore(cog_data_path(self) / "tags.db")
 
         self.session: aiohttp.ClientSession = aiohttp.ClientSession()
 
@@ -125,6 +139,95 @@ class Tags(
         ]
         return "\n".join(text)
 
+    async def cog_load(self) -> None:
+        await self.store.open()
+        try:
+            await self._move_from_config()
+        except BaseException:
+            # A refused load never reaches cog_unload, so close what __init__ and open() started.
+            await self.session.close()
+            await self.store.close()
+            raise
+        self.initialize_task = self.create_task(self.initialize())
+        self.unload_idle_task = self.create_task(self.unload_idle())
+
+    async def _move_from_config(self) -> None:
+        """Copy every tag out of Config into the store, compare, then strip Config's copy."""
+        guild_group = self.config._get_base_group(Config.GUILD)
+        try:
+            raw_guilds: Dict[str, Any] = await self.config._driver.get(guild_group.identifier_data)
+        except KeyError:
+            raw_guilds = {}
+        held: Dict[int, Dict[str, Any]] = {
+            int(guild_id): data["tags"]
+            for guild_id, data in raw_guilds.items()
+            if isinstance(data, dict) and data.get("tags")
+        }
+        if global_tags := await self.config.tags():
+            held[GLOBAL] = global_tags
+        moved = await self.store.moved()
+        if not held:
+            if not moved:
+                await self.store.mark_moved()
+            return
+        backup = await asyncio.to_thread(self._write_backup, held)
+        held = {scope: self._dated(scope, tags) for scope, tags in held.items()}
+        if moved:
+            # Only a cut-short strip or an older Tags loaded since leaves tags here; never overwrite the store.
+            added = 0
+            for scope, tags in held.items():
+                added += await self.store.put_many(scope, tags, only_new=True)
+            log.warning(
+                "Tags: Config still held tags after the move; added %d missing ones to the store (backup: %s)",
+                added,
+                backup,
+            )
+        else:
+            # A move cut short leaves rows behind, so it starts over from Config.
+            await self.store.clear()
+            await self.store.import_all(held)
+            if problems := await self.store.mismatches(held):
+                await self.store.clear()
+                raise CogLoadError(
+                    "Tags will not load: its tags did not copy intact into the new store "
+                    f"({'; '.join(problems[:5])}). Nothing was changed in Config - reload to try again."
+                )
+            await self.store.mark_moved()
+            log.info(
+                "Tags: moved %d tags from %d servers out of Config (backup: %s)",
+                sum(len(tags) for tags in held.values()),
+                len(held) - (GLOBAL in held),
+                backup,
+            )
+        stripped = {
+            guild_id: {key: value for key, value in data.items() if key != "tags"}
+            for guild_id, data in raw_guilds.items()
+            if isinstance(data, dict)
+        }
+        # One write for every server: clearing them one by one would rewrite the file once each.
+        await self.config._driver.set(
+            guild_group.identifier_data, value={k: v for k, v in stripped.items() if v}
+        )
+        await self.config.tags.clear()
+
+    def _dated(self, scope: int, tags: Dict[str, Any]) -> Dict[str, Any]:
+        """Give tags saved before creation dates existed one, as loading them used to."""
+        return {
+            name: data
+            if "created_at" in data or "tag" not in data
+            else Tag.from_dict(self, name, data, guild_id=scope or None).to_dict()
+            for name, data in tags.items()
+        }
+
+    def _write_backup(self, held: Dict[int, Dict[str, Any]]) -> Path:
+        folder = cog_data_path(self)
+        path = folder / "config_tags_backup.json"
+        if path.exists():
+            path = folder / f"config_tags_backup_{int(time.time())}.json"
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump({str(scope): tags for scope, tags in held.items()}, fp, ensure_ascii=False)
+        return path
+
     async def cog_unload(self) -> None:
         await super().cog_unload()
         try:
@@ -134,43 +237,23 @@ class Tags(
 
     async def __unload(self) -> None:
         self.bot.remove_dev_env_value("tags")
-        if self.initialize_task:
-            self.initialize_task.cancel()
+        for task in (self.initialize_task, self.unload_idle_task):
+            if task:
+                task.cancel()
         await self.session.close()
+        await self.store.close()
 
     async def red_delete_data_for_user(self, *, requester: RequesterType, user_id: int) -> None:
         if requester not in ("discord_deleted_user", "user"):
             return
-        guilds_data = await self.config.all_guilds()
-        for guild_id, data in guilds_data.items():
-            # Iterate stored data to preserve left servers, matching IDs exactly to prevent substring collisions.
-            doomed = [
-                name
-                for name, tag in (data.get("tags") or {}).items()
-                if tag.get("author_id") == user_id
-            ]
-            if not doomed:
-                continue
-            async with self.config.guild_from_id(guild_id).tags() as t:
-                for name in doomed:
-                    t.pop(name, None)
-            # `get_tag` reads the cache, not Config - without this the tags keep
-            # working until the next reload.
-            for name in doomed:
-                if tag := self.guild_tag_cache.get(guild_id, {}).get(name):
-                    tag.remove_from_cache()
-
-        global_data = await self.config.tags()
-        doomed = [
-            name for name, tag in global_data.items() if tag.get("author_id") == user_id
-        ]
-        if doomed:
-            async with self.config.tags() as t:
-                for name in doomed:
-                    t.pop(name, None)
-            for name in doomed:
-                if tag := self.global_tag_cache.get(name):
-                    tag.remove_from_cache()
+        doomed = await self.store.by_author(user_id)
+        if not doomed:
+            return
+        await self.store.delete_many(doomed)
+        for scope, name in doomed:
+            cache = self.global_tag_cache if scope == GLOBAL else self.guild_tag_cache.get(scope, {})
+            if tag := cache.get(name):
+                tag.remove_from_cache()
 
     def task_done_callback(self, task: asyncio.Task) -> None:
         try:
@@ -189,25 +272,77 @@ class Tags(
         data = await self.config.all()
         await self.initialize_interpreter(data)
 
-        global_tags = data["tags"]
-        async for global_tag_name, global_tag_data in AsyncIter(global_tags.items(), steps=50):
-            tag = Tag.from_dict(self, global_tag_name, global_tag_data)
+        self._tag_scopes |= await self.store.scopes()
+        await self.load_scope(GLOBAL)
+        log.debug("Loaded global tags; %d servers have tags.", len(self._tag_scopes))
+
+    async def ensure_loaded(self, guild: Union[discord.abc.Snowflake, int, None]) -> None:
+        """
+        Make sure a server's tags are in memory before reading them.
+
+        Server tags load on first use and leave after an hour without one.
+        ``get_tag``, ``get_unique_tags`` and the cache dicts only see loaded
+        servers, so other cogs should await this first. Global tags are always loaded.
+        """
+        if self.initialize_task and not self.initialize_task.done():
+            await asyncio.wait({self.initialize_task})
+        scope = guild if isinstance(guild, int) else getattr(guild, "id", GLOBAL)
+        if scope == GLOBAL:
+            return
+        if scope in self._loaded:
+            self._touch(scope)
+            return
+        if scope not in self._tag_scopes:
+            return
+        if (task := self._loading.get(scope)) is None:
+            task = self._loading[scope] = asyncio.create_task(self.load_scope(scope))
+            task.add_done_callback(lambda _: self._loading.pop(scope, None))
+        # Shielded so one cancelled caller doesn't cancel the load the others are waiting on.
+        await asyncio.shield(task)
+
+    def _touch(self, scope: int) -> None:
+        self._loaded[scope] = time.monotonic()
+        self._loaded.move_to_end(scope)
+
+    async def load_scope(self, scope: int) -> None:
+        """Rebuild one server's (or the global) tag cache from the store, dropping what was cached before."""
+        cache = self.global_tag_cache if scope == GLOBAL else self.guild_tag_cache.get(scope, {})
+        for tag in set(cache.values()):
+            tag.remove_from_cache()
+        stored = await self.store.scope_tags(scope)
+        async for name, tag_data in AsyncIter(stored.items(), steps=100):
+            try:
+                tag = Tag.from_dict(self, name, tag_data, guild_id=scope or None)
+            except (KeyError, TypeError, ValueError):
+                log.warning("Skipped stored tag %r in scope %s: unreadable data %r", name, scope, tag_data)
+                continue
             tag.add_to_cache()
-            if "created_at" not in global_tag_data:
-                await tag.update_config()
+        if scope != GLOBAL:
+            self._touch(scope)
+            if not stored:
+                self._tag_scopes.discard(scope)
 
-        guilds_data = await self.config.all_guilds()
-        async for guild_id, guild_data in AsyncIter(guilds_data.items(), steps=100):
-            await self.cache_guild(guild_id, guild_data)
+    async def unload_idle(self) -> None:
+        """Drop servers whose tags weren't looked up for an hour, oldest first."""
+        while True:
+            if not self._loaded:
+                await asyncio.sleep(IDLE_UNLOAD)
+                continue
+            scope, last = next(iter(self._loaded.items()))
+            if (wait := last + IDLE_UNLOAD - time.monotonic()) > 0:
+                await asyncio.sleep(wait)
+                continue
+            await self._unload_scope(scope)
+            await asyncio.sleep(0)
 
-        log.debug("Built tag cache.")
-
-    async def cache_guild(self, guild_id: int, guild_data: Dict[str, Dict[str, Any]]) -> None:
-        async for tag_name, tag_data in AsyncIter(guild_data["tags"].items(), steps=50):
-            tag = Tag.from_dict(self, tag_name, tag_data, guild_id=guild_id)
-            tag.add_to_cache()
-            if "created_at" not in tag_data:
-                await tag.update_config()
+    async def _unload_scope(self, scope: int) -> None:
+        for tag in [t for t in self._dirty_tags if t.guild_id == scope]:
+            await tag.save()
+            self._dirty_tags.discard(tag)
+        if scope in self._loaded and self._loaded[scope] + IDLE_UNLOAD <= time.monotonic():
+            # Cooldowns stay in TSE's own table, so a reloaded tag keeps its {cooldown}.
+            self.guild_tag_cache.pop(scope, None)
+            del self._loaded[scope]
 
     def search_tag(self, tag_name: str, guild: Optional[discord.Guild] = None) -> List[Tag]:
         tags = self.get_unique_tags(guild)
@@ -265,6 +400,24 @@ class Tags(
     def get_unique_tags(self, guild: Optional[discord.Guild] = None) -> List[Tag]:
         path = self.guild_tag_cache.get(guild.id, {}) if guild else self.global_tag_cache
         return sorted(set(path.values()), key=lambda t: t.name)
+
+    def tag_name_conflict(self, guild: Optional[discord.Guild], tag_name: str) -> Optional[str]:
+        """
+        Why `tag_name` can't be claimed by a new or renamed tag, or None if it can.
+
+        The `TagName` converter's checks, for callers that don't run converters.
+        Server tags may share a global tag's name, and global tags ignore server
+        tags, as with the commands. Await `ensure_loaded(guild)` first.
+        """
+        if self.bot.get_command(tag_name) is not None:
+            return f"`{tag_name}` is already a registered command."
+        if guild is not None:
+            tag: Optional[Tag] = self.get_tag(guild, tag_name, check_global=False)
+        else:
+            tag = self.get_tag(None, tag_name, global_priority=True)
+        if tag is not None:
+            return f"`{tag_name}` is already a registered tag or alias."
+        return None
 
     async def validate_tagscript(self, ctx: commands.Context, tagscript: str) -> bool:
         actions = await self.check_tagscript(tagscript)

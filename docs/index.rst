@@ -36,6 +36,10 @@ Welcome to Cool-Cogs's documentation!
    tags/example_tags
    tags/owner_guide
 
+.. Kept deliberately. The SlashTags cog is not part of this repository, but
+   these pages are the only surviving documentation for it, so they stay.
+   Do not prune them for being "orphaned".
+
 .. toctree::
    :maxdepth: 2
    :caption: SlashTags Documentation

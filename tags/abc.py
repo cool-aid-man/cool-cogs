@@ -27,7 +27,7 @@ SOFTWARE.
 import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import Any, Coroutine, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, Union
 
 import discord
 import TagScriptEngine as tse
@@ -36,6 +36,7 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 
 from .objects import Tag
+from .store import TagStore
 
 
 class MixinMeta(ABC):
@@ -47,6 +48,7 @@ class MixinMeta(ABC):
     """
 
     config: Config
+    store: TagStore
     bot: Red
     session: ClientSession
     engine: Union[tse.AsyncInterpreter, tse.Interpreter]
@@ -102,7 +104,13 @@ class MixinMeta(ABC):
     async def initialize(self) -> None: ...
 
     @abstractmethod
-    async def cache_guild(self, guild_id: int, guild_data: Dict[str, Dict[str, Any]]) -> None: ...
+    async def load_scope(self, scope: int) -> None: ...
+
+    @abstractmethod
+    async def ensure_loaded(self, guild: Union[discord.abc.Snowflake, int, None]) -> None: ...
+
+    @abstractmethod
+    def _touch(self, scope: int) -> None: ...
 
     @abstractmethod
     async def show_tag_usage(
@@ -139,6 +147,9 @@ class MixinMeta(ABC):
 
     @abstractmethod
     def get_unique_tags(self, guild: Optional[discord.Guild] = None) -> List[Tag]: ...
+
+    @abstractmethod
+    def tag_name_conflict(self, guild: Optional[discord.Guild], tag_name: str) -> Optional[str]: ...
 
     @abstractmethod
     async def validate_tagscript(self, ctx: commands.Context, tagscript: str) -> bool: ...
@@ -187,6 +198,7 @@ class MixinMeta(ABC):
         reply: bool,
         overrides: Dict[Any, Any],
         sleeps: Optional[List[Dict[str, Any]]] = None,
+        markers: Optional[List[Tuple[Tuple[int, int], Callable[[], Awaitable[Any]]]]] = None,
     ) -> None: ...
 
     @abstractmethod

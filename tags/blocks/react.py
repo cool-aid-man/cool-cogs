@@ -35,6 +35,11 @@ class ReactBlock(Block):
     If the name used is ``reactu``, it will react to the tag invocation instead.
     The given emoji can be custom or unicode emoji. Emojis can be split with ",".
 
+    ``{react}`` reacts as soon as the tag response is sent. ``{reactu}`` reacts at
+    the position it is written in, relative to the tag's command blocks:
+    ``{reactu:✅}{c:ping}`` reacts before ``ping`` runs, ``{c:ping}{reactu:✅}``
+    after. ``{reactu}`` does nothing if the tag also deletes the invocation.
+
     The block accepts emojis being passed to the parameter or the payload, but not both.
 
     **Usage:** ``{react(<emoji,emoji>):[emoji,emoji]}``
@@ -62,7 +67,13 @@ class ReactBlock(Block):
 
     def process(self, ctx: Context) -> Optional[str]:
         emojis = ctx.verb.parameter or ctx.verb.payload
-        ctx.response.actions[ctx.verb.declaration.lower()] = [
-            arg.strip() for arg in emojis.split(",")[:5]
-        ]
+        declaration = ctx.verb.declaration.lower()
+        actions = ctx.response.actions
+        actions[declaration] = [arg.strip() for arg in emojis.split(",")[:5]]
+        if declaration == "reactu":
+            # Position recorded like DeleteBlock's; the last {reactu} wins, position included.
+            actions["reactu_at"] = (
+                len(actions.get("commands", [])),
+                len(actions.get("sleeps", [])),
+            )
         return ""

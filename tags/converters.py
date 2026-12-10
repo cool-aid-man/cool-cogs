@@ -68,6 +68,7 @@ class TagName(TagSearcher, commands.Converter[str]):
             raise commands.BadArgument(f"`{argument}` is already a registered command.")
 
         if not self.allow_named_tags:
+            await ctx.cog.ensure_loaded(ctx.guild)
             tag = self.get_tag(ctx, argument)
             if tag:
                 raise commands.BadArgument(f"`{argument}` is already a registered tag or alias.")
@@ -80,6 +81,7 @@ class TagConverter(TagSearcher, commands.Converter[Tag]):
         if not ctx.guild and not await ctx.bot.is_owner(ctx.author):
             raise commands.BadArgument("Tags can only be used in guilds.")
 
+        await ctx.cog.ensure_loaded(ctx.guild)
         tag = self.get_tag(ctx, argument)
         if tag:
             return tag

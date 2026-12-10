@@ -27,23 +27,6 @@ class DashboardMixin(MixinMeta):
     async def on_dashboard_cog_add(self, dashboard_cog: commands.Cog):
         dashboard_cog.rpc.third_parties_handler.add_third_party(self)
 
-    def tag_name_conflict(self, guild: Optional[discord.Guild], tag_name: str) -> Optional[str]:
-        """
-        Repeat the `TagName` converter's checks for a name the dashboard is about
-        to claim - the dashboard builds its own form and never runs converters.
-        Scope matches the commands: guild pages ignore global tags, the global
-        page ignores guild tags.
-        """
-        if self.bot.get_command(tag_name) is not None:
-            return f"`{tag_name}` is already a registered command."
-        if guild is not None:
-            tag: Optional[Tag] = self.get_tag(guild, tag_name, check_global=False)
-        else:
-            tag = self.get_tag(None, tag_name, global_priority=True)
-        if tag is not None:
-            return f"`{tag_name}` is already a registered tag or alias."
-        return None
-
     async def save_dashboard_tags(
         self,
         user: discord.User,
@@ -55,7 +38,7 @@ class DashboardMixin(MixinMeta):
         Resolve and check the whole submission, then apply it.
 
         Two passes on purpose: a check that runs mid-write isn't a check. The old
-        single loop wrote tags to config one at a time and returned on the first
+        single loop wrote tags one at a time and returned on the first
         failure, leaving the save half-applied and skipping the deletions entirely.
         """
         rows: List[Tuple[Optional[str], str, str]] = [
@@ -101,6 +84,16 @@ class DashboardMixin(MixinMeta):
             if duplicate := first_duplicate(values):
                 return SaveResult(warning=message.format(duplicate))
 
+        # A name this save frees (renamed away, or a deleted tag's name or alias) is open to a new row.
+        freed: Set[str] = {tag.name for tag, _ in renames} | {
+            name for tag in deletions for name in (tag.name, *tag.aliases)
+        }
+        for tag_name, _ in creations:
+            if tag_name in freed and self.bot.get_command(tag_name) is None:
+                continue
+            if conflict := self.tag_name_conflict(guild, tag_name):
+                return SaveResult(warning=f"{conflict} Nothing was saved.")
+
         # The global page is owner-only; the guild page also admits mods, who don't
         # necessarily have Manage Server.
         member = guild.get_member(user.id) if guild is not None else None
@@ -120,13 +113,13 @@ class DashboardMixin(MixinMeta):
 
         # Nothing above this line writes anything.
         for tag, new_name in renames:
-            await tag.rename(new_name)
+            await tag.rename(new_name, actor=user)
         for tag, tagscript in edits:
-            await tag.edit_tagscript(tagscript)
+            await tag.edit_tagscript(tagscript, actor=user)
         # Deletions before creations, so a name freed by either a rename or a
         # deletion is available to a new row in the same save.
         for tag in deletions:
-            await tag.delete()
+            await tag.delete(actor=user)
         for tag_name, tagscript in creations:
             tag = get_tags_cog(
                 self.bot,
@@ -136,7 +129,7 @@ class DashboardMixin(MixinMeta):
                 author_id=user.id,
                 created_at=datetime.datetime.now(tz=datetime.timezone.utc),
             )
-            await tag.initialize()
+            await tag.initialize(actor=user)
         return SaveResult(summary=self.describe_save(renames, edits, creations, deletions))
 
     @staticmethod
@@ -331,6 +324,7 @@ class DashboardMixin(MixinMeta):
                     entry for entry in self.tags.entries if entry.csrf_token.data is not None
                 ]
 
+        await self.ensure_loaded(guild)
         # Key by `tag.name` only (excluding aliases) so missing alias keys aren't mistaken for deleted tags.
         if guild is not None:
             # .get, not [] - guild_tag_cache is a defaultdict, and indexing it on

@@ -33,6 +33,15 @@ class DeleteBlock(Block):
     """
     Delete blocks will delete the invocation message if the given parameter is true. If there is no parameter i.e. ``{delete}`` it will default to true.
 
+    Like the ``{sleep}`` block, the delete happens at the position it is written
+    in, relative to the tag's command blocks: ``{delete}{c:ping}`` deletes the
+    message before ``ping`` runs, while ``{c:ping}{delete}`` deletes it after.
+
+    .. tip::
+        Some commands need the invocation message to still exist while they run,
+        e.g. ones that read its **attachments** or react to it. Place ``{delete}``
+        **after** such commands.
+
     **Usage:** ``{delete([bool])``
 
     **Aliases:** ``delete``, ``del``
@@ -61,7 +70,10 @@ class DeleteBlock(Block):
         if ctx.verb.parameter is None:
             value = True
         else:
-            # helper_parse_if returns None for both, and the processor's
+            # helper_parse_if returns None for empty/unparseable input; a real bool keeps the reactu gate working.
             value = helper_parse_if(ctx.verb.parameter) or False
         ctx.response.actions["delete"] = value
+        # Record the position among command/sleep steps so the processor deletes in source order.
+        actions = ctx.response.actions
+        actions["delete_at"] = (len(actions.get("commands", [])), len(actions.get("sleeps", [])))
         return ""
