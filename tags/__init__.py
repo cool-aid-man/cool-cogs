@@ -31,7 +31,6 @@ from pathlib import Path
 from redbot.core.bot import Red
 from redbot.core.errors import CogLoadError
 
-from .core import Tags
 from .utils import validate_discord_version, validate_tagscriptengine
 
 VERSION_RE = re.compile(r"AdvancedTagScript==(\d+\.\d+\.\d+)")
@@ -63,6 +62,8 @@ conflicting_cogs = (
 async def setup(bot: Red) -> None:
     await validate_discord_version(bot)
     await validate_tagscriptengine(bot, tse_version)
+    # Imported after the check, so an outdated TagScript gets its message, not an ImportError.
+    from .core import Tags
 
     for cog_name, module_name, tag_name in conflicting_cogs:
         if bot.get_cog(cog_name):

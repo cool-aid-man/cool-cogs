@@ -24,17 +24,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
-from importlib import reload
-from typing import Final, Generator, List, Literal, Sequence, Tuple, TypeAlias, Union
+import re
+import sys
+from pathlib import Path
+from typing import Final, Generator, List, Literal, Optional, Sequence, Tuple, TypeAlias, Union
 
 import discord
 from redbot.core import commands
 from redbot.core.bot import Red
+from redbot.core.data_manager import cog_data_path
 from redbot.core.errors import CogLoadError
 
 from .views import PageSource, PaginatedView
 
-PIP: Final[str] = "pip3"
+TSE_VERSION_RE: Final[re.Pattern] = re.compile(
+    r"""^__version__\b[^=\n]*=\s*["']([^"']+)["']""", re.MULTILINE
+)
 
 # Minimum discord.py version providing Components V2 support (LayoutView, Container, etc.).
 COMPONENTS_V2_DPY_VERSION: Final[Tuple[int, int, int]] = (2, 6, 0)
@@ -74,42 +79,86 @@ async def validate_discord_version(bot: Red) -> None:
     raise CogLoadError(message)
 
 
-async def validate_tagscriptengine(bot: Red, tse_version: str, *, reloaded: bool = False) -> None:
+def _version_tuple(version: Optional[str]) -> Tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version or "")[:3])
+
+
+def _version_on_disk(folder: Path) -> Optional[str]:
+    try:
+        text = (folder / "TagScriptEngine" / "__init__.py").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = TSE_VERSION_RE.search(text)
+    return match.group(1) if match else None
+
+
+def _next_tagscriptengine() -> Optional[Path]:
+    for entry in sys.path:
+        folder = Path(entry or ".").resolve()
+        if (folder / "TagScriptEngine" / "__init__.py").is_file():
+            return folder
+    return None
+
+
+async def validate_tagscriptengine(bot: Red, tse_version: str) -> None:
+    pip_install = f"`[p]pipinstall AdvancedTagScript=={tse_version}`"
+    uninstall = (
+        f"`{sys.executable} -m pip uninstall -y "
+        "AdvancedTagScript AdvancedTagScriptEngine TagScriptEngine TagScript`"
+    )
     try:
         import TagScriptEngine as tse
     except ImportError as exc:
-        raise CogLoadError(
-            "The Tags cog failed to install TagScriptEngine. Reinstall the cog and restart your "
-            "bot. If it continues to fail to load, contact the cog author."
-        ) from exc
-
-    commands = [
-        f"`{PIP} uninstall -y TagScript`",
-        f"`{PIP} uninstall -y TagScriptEngine`",
-        f"`{PIP} uninstall -y AdvancedTagScriptEngine`",
-        f"`{PIP} install AdvancedTagScript=={tse_version}`",
-    ]
-    commands = "\n".join(commands)
-
-    message = (
-        "The Tags cog attempted to install TagScriptEngine, but the version installed "
-        "is outdated. Shut down your bot, then in shell in your venv, run the following "
-        f"commands:\n{commands}\nAfter running these commands, restart your bot and reload "
-        "Tags. If it continues to fail to load, contact the cog author."
-    )
-
-    if not hasattr(tse, "VersionInfo"):
-        if not reloaded:
-            reload(tse)
-            await validate_tagscriptengine(bot, tse_version, reloaded=True)
-            return
-
+        message = (
+            f"Tags needs AdvancedTagScript {tse_version}, but it isn't installed. "
+            f"Run {pip_install}, then restart your bot and load Tags."
+        )
         await bot.send_to_owners(message)
-        raise CogLoadError(message)
+        raise CogLoadError(message) from exc
 
-    if tse.version_info < tse.VersionInfo.from_str(tse_version):
-        await bot.send_to_owners(message)
-        raise CogLoadError(message)
+    loaded = getattr(tse, "__version__", None)
+    wanted = _version_tuple(tse_version)
+    if _version_tuple(loaded) >= wanted:
+        return
+
+    found = loaded or "an old version"
+    lib = (cog_data_path(raw_name="Downloader") / "lib").resolve()
+    lib_ok = _version_tuple(_version_on_disk(lib)) >= wanted
+    # Red appends its lib folder to sys.path, so any other copy is the one a restart loads.
+    folder = _next_tagscriptengine()
+    on_disk = _version_on_disk(folder) if folder else None
+
+    if _version_tuple(on_disk) >= wanted:
+        message = (
+            f"AdvancedTagScript {on_disk} is installed, but your bot still has {found} loaded. "
+            "Python keeps a library loaded until the bot restarts, so restart your bot, "
+            "then load Tags."
+        )
+        if folder != lib and lib_ok:
+            message += (
+                f"\nBefore restarting, you can remove the extra copy in `{folder}`, "
+                "so it can't hide a future update. Run this in a terminal on the bot's "
+                f"machine:\n{uninstall}"
+            )
+    elif folder is not None and folder != lib:
+        steps = [f"1. Run this in a terminal on the bot's machine:\n{uninstall}"]
+        if not lib_ok:
+            steps.append(f"2. Run {pip_install}")
+        steps.append(f"{len(steps) + 1}. Restart your bot, then load Tags.")
+        copy = f"an older copy ({loaded})" if loaded else "an older copy"
+        message = (
+            f"Tags needs AdvancedTagScript {tse_version}, but {copy} in "
+            f"`{folder}` is loaded in place of the one Red installs for cogs, so cog updates "
+            "can't replace it. To fix it:\n" + "\n".join(steps)
+        )
+    else:
+        message = (
+            f"Tags needs AdvancedTagScript {tse_version}, but {found} is installed. "
+            f"Run {pip_install}, then restart your bot and load Tags."
+        )
+
+    await bot.send_to_owners(message)
+    raise CogLoadError(message)
 
 
 def chunks(l: Sequence, n: int) -> Generator:
