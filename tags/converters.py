@@ -38,6 +38,36 @@ from .utils import MAX_TAG_NAME_LENGTH
 PASTEBIN_RE: Pattern[str] = re.compile(
     r"(?:https?://(?:www\.)?)?pastebin\.com/(?:raw/)?([a-zA-Z0-9]+)"
 )
+# Like Discord, a fence's first line is a language only when it's one word followed by a newline.
+CODE_FENCE_RE: Pattern[str] = re.compile(r"```(?:[\w+#.-]*[ \t]*\n)?(.*?)\n?```", re.DOTALL)
+DOUBLE_TICK_RE: Pattern[str] = re.compile(r"``(?!`)(.+?)(?<!`)``", re.DOTALL)
+SINGLE_TICK_RE: Pattern[str] = re.compile(r"`([^`]+)`")
+
+
+def unwrap_code(text: str) -> str:
+    """
+    The script inside one code block or inline code wrapped around all of ``text``.
+
+    Discord leaves text in code alone, so ``{c:ping}`` isn't turned into ``{©ping}``
+    there. Anything else, including two code blocks, is returned unchanged.
+    """
+    stripped = text.strip()
+    if match := CODE_FENCE_RE.fullmatch(stripped):
+        inner = match.group(1)
+        if "```" in inner:
+            return text
+    elif match := DOUBLE_TICK_RE.fullmatch(stripped):
+        inner = match.group(1)
+        if "``" in inner:
+            return text
+        # Discord drops one space on each side, which lets inline code start or end with a backtick.
+        if len(inner) > 2 and inner.startswith(" ") and inner.endswith(" "):
+            inner = inner[1:-1]
+    elif match := SINGLE_TICK_RE.fullmatch(stripped):
+        inner = match.group(1)
+    else:
+        return text
+    return inner if inner.strip() else text
 
 
 class TagSearcher:
@@ -95,11 +125,15 @@ GuildTagConverter: TagConverter = TagConverter(check_global=False, global_priori
 
 class TagScriptConverter(commands.Converter[str]):
     async def convert(self, ctx: commands.Context, argument: str) -> str:
+        return await self.validate(ctx, unwrap_code(argument))
+
+    @staticmethod
+    async def validate(ctx: commands.Context, tagscript: str) -> str:
         try:
-            await ctx.cog.validate_tagscript(ctx, argument)
+            await ctx.cog.validate_tagscript(ctx, tagscript)
         except TagError as e:
             raise commands.BadArgument(str(e))
-        return argument
+        return tagscript
 
 
 class PastebinConverter(TagScriptConverter):
@@ -112,7 +146,8 @@ class PastebinConverter(TagScriptConverter):
             if resp.status != 200:
                 raise commands.BadArgument(f"`{argument}` is not a valid Pastebin link.")
             tagscript = await resp.text()
-        return await super().convert(ctx, tagscript)
+        # A paste is raw text, never Discord markdown, so it's saved as written.
+        return await self.validate(ctx, tagscript)
 
 
 class MessageConverter(commands.MessageConverter):

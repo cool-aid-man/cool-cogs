@@ -61,6 +61,8 @@ log: logging.Logger = logging.getLogger("red.coolaid.tags")
 TAGSCRIPT_LIMIT: Final[int] = 10_000
 # A server's tags leave memory after this long without a lookup.
 IDLE_UNLOAD: Final[int] = 3600
+# Read from the raw script too, since a channel built from {args} or {if} can be blank when the tag is saved.
+CHANNEL_COMMAND_RE: Final["re.Pattern[str]"] = re.compile(r"\{\s*(?:c|com|command)\s*[(.]", re.IGNORECASE)
 
 
 class Tags(
@@ -77,7 +79,7 @@ class Tags(
     The TagScript documentation can be found [here](https://cool-cogs.readthedocs.io/en/latest/).
     """
 
-    __version__: Final[str] = "3.2.0"
+    __version__: Final[str] = "3.3.1"
     __author__: Final[List[str]] = ["Cool aid", "inthedark.org", "PhenoM4n4n", "sravan", "npc203"]
 
     def __init__(self, bot: Red) -> None:
@@ -440,7 +442,10 @@ class Tags(
                 output = await output
         except tse.WorkloadExceededError as error:
             raise TagWorkloadExceeded(MAX_TAGSCRIPT_WORKLOAD) from error
-        return output.actions
+        actions = output.actions
+        if CHANNEL_COMMAND_RE.search(tagscript):
+            actions["command_channel"] = True
+        return actions
 
     @staticmethod
     def check_tagscript_permissions(actions: Dict[str, Any], *, manage_guild: bool) -> None:
@@ -452,3 +457,7 @@ class Tags(
                 raise MissingTagPermissions(
                     f"You must have **Manage Server** permissions to use the `{block}` block."
                 )
+        if actions.get("command_targets") or actions.get("command_channel"):
+            raise MissingTagPermissions(
+                "You must have **Manage Server** permissions to run a command in another channel."
+            )

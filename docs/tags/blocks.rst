@@ -15,6 +15,24 @@ Block Syntax
 
 ``<arg>`` = Required
 
+Writing TagScript In Discord
+----------------------------
+
+Discord turns ``:word:`` into an emoji when the word is an emoji name, so
+``{=(log):c:botutils elog}`` arrives as ``{=(log)©botutils elog}``. Wrap the
+TagScript in a code block, with or without a language, or in inline code when
+you run ``[p]tag add``, ``edit`` or ``append``. The bot saves what's inside:
+
+.. code-block:: none
+
+    [p]tag add elog ```py
+    {=(log):c:botutils elog}
+    {{log}}
+    ```
+
+Only one wrapper around the whole TagScript is removed, so to save a tag whose
+reply is nothing but a code block, add any text outside it or use the dashboard.
+
 .. _Declining Blocks:
 
 When A Block Cannot Handle Its Input

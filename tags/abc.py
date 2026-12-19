@@ -188,6 +188,7 @@ class MixinMeta(ABC):
         silent: bool,
         reply: bool,
         overrides: Dict[Any, Any],
+        move: Union[discord.abc.Messageable, str, None] = None,
     ) -> None: ...
 
     @abstractmethod
@@ -199,6 +200,7 @@ class MixinMeta(ABC):
         overrides: Dict[Any, Any],
         sleeps: Optional[List[Dict[str, Any]]] = None,
         markers: Optional[List[Tuple[Tuple[int, int], Callable[[], Awaitable[Any]]]]] = None,
+        moves: Optional[Dict[int, Union[discord.abc.Messageable, str]]] = None,
     ) -> None: ...
 
     @abstractmethod

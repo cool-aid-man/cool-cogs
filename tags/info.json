@@ -13,7 +13,7 @@
     ],
     "required_cogs": {},
     "requirements": [
-        "AdvancedTagScript==3.4.0",
+        "AdvancedTagScript==3.5.0",
         "orjson",
         "tabulate",
         "rapidfuzz",

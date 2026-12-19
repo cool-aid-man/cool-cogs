@@ -32,6 +32,7 @@ import discord
 import TagScriptEngine as tse
 from redbot.core import Config, commands
 from redbot.core.bot import Red
+from redbot.core.utils import can_user_react_in
 from redbot.core.utils.chat_formatting import box, humanize_list, humanize_number, inline, pagify
 
 from .errors import TagAliasError
@@ -365,6 +366,39 @@ class SilentContext(commands.Context):
 
     async def reply(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+
+class MovedContext(commands.Context):
+    """Context for a ``{c(#channel):...}`` command: it runs and posts in that
+    channel, while its message stays the one the tag was used with."""
+
+    async def send(self, *args: Any, **kwargs: Any) -> Optional[discord.Message]:
+        reference = kwargs.get("reference")
+        if reference is not None:
+            channel_id = getattr(reference, "channel_id", None) or getattr(
+                getattr(reference, "channel", None), "id", None
+            )
+            # Discord can't reply across channels, so a reply to the tag's message posts plainly.
+            if channel_id != self.channel.id:
+                kwargs.pop("reference")
+                kwargs.pop("mention_author", None)
+        return await super().send(*args, **kwargs)
+
+    async def react_quietly(self, reaction: Any, *, message: Optional[str] = None) -> bool:
+        # Red checks ctx.channel, but the reaction goes on the message, which stayed where the tag was used.
+        try:
+            if not can_user_react_in(self.me, self.message.channel):
+                raise RuntimeError
+            await self.message.add_reaction(reaction)
+        except (RuntimeError, discord.HTTPException):
+            if message is not None:
+                await self.send(message)
+            return False
+        return True
+
+
+class SilentMovedContext(SilentContext, MovedContext):
+    """A ``{silent}`` tag's ``{c(#channel):...}`` command."""
 
 
 class ReplyContext(commands.Context):
